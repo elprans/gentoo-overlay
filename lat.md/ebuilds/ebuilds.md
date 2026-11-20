@@ -4,6 +4,7 @@ Local package customizations can use overlay ebuilds or Portage user patches app
 
 - [[codex]] — Codex ebuild, source patches, and dependency bundle
 - [[kache]] — Compiler cache, store compression, and compiler shims
+- [[google-antigravity-cli]] — Antigravity CLI releases ahead of GURU
 
 ## Patch maintenance
 
