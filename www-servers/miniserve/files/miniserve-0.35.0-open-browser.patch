@@ -1,0 +1,221 @@
+From 218effd17026beddf2b12f9b430e488f2d794995 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Mon, 23 Nov 2026 19:38:44 +0000
+Subject: [PATCH] Add --open to open the served URL in the browser
+
+Once the listeners are bound, run xdg-open (open on macOS) with the
+loopback URL when the server listens on one, else the first displayed
+URL. The opener runs detached and is reaped in a thread; a failure to
+start it is logged and the server keeps serving.
+---
+ src/args.rs   |  7 ++++++
+ src/config.rs |  4 ++++
+ src/main.rs   | 65 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ tests/open.rs | 65 +++++++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 141 insertions(+)
+ create mode 100644 tests/open.rs
+
+diff --git a/src/args.rs b/src/args.rs
+index 2dc349a..bcf8aa4 100644
+--- a/src/args.rs
++++ b/src/args.rs
+@@ -212,6 +212,13 @@ pub struct CliArgs {
+     #[arg(short = 'q', long = "qrcode", env = "MINISERVE_QRCODE")]
+     pub qrcode: bool,
+ 
++    /// Open the served URL in the default browser once the server is listening
++    ///
++    /// Runs `xdg-open` (`open` on macOS) with the loopback URL when the server
++    /// listens on one, and otherwise with the first available URL.
++    #[arg(long = "open", env = "MINISERVE_OPEN")]
++    pub open: bool,
++
+     /// Enable file uploading (and optionally specify for which directory)
+     ///
+     /// The provided path is not a physical file system path. Instead, it's relative to the serve
+diff --git a/src/config.rs b/src/config.rs
+index 6ccaf4f..a163eb7 100644
+--- a/src/config.rs
++++ b/src/config.rs
+@@ -112,6 +112,9 @@ pub struct MiniserveConfig {
+     /// Enable QR code display
+     pub show_qrcode: bool,
+ 
++    /// Open the served URL in the default browser at startup
++    pub open_browser: bool,
++
+     /// Enable recursive directory size calculation
+     pub directory_size: bool,
+ 
+@@ -353,6 +356,7 @@ impl MiniserveConfig {
+             pretty_urls: args.pretty_urls,
+             on_duplicate_files: args.on_duplicate_files,
+             show_qrcode: args.qrcode,
++            open_browser: args.open,
+             directory_size: args.directory_size,
+             mkdir_enabled: args.mkdir_enabled,
+             file_upload: args.allowed_upload_dir.is_some(),
+diff --git a/src/main.rs b/src/main.rs
+index b26a3e0..6e00f3e 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,5 +1,6 @@
+ use std::io::{self, IsTerminal, Write};
+ use std::net::{IpAddr, SocketAddr, TcpListener};
++use std::process::{Command, Stdio};
+ use std::thread;
+ use std::time::Duration;
+ 
+@@ -322,6 +323,15 @@ async fn run(miniserve_config: MiniserveConfig) -> Result<(), StartupError> {
+         }
+     }
+ 
++    // The listeners are bound, so the browser's request waits in the backlog
++    // until the server starts accepting.
++    if miniserve_config.open_browser {
++        match browser_url(&display_urls) {
++            Some(url) => open_browser(url),
++            None => warn!("No URL to open in the browser"),
++        }
++    }
++
+     if !miniserve_config.quiet && io::stdout().is_terminal() {
+         println!("Quit by pressing CTRL-C");
+     }
+@@ -330,6 +340,37 @@ async fn run(miniserve_config: MiniserveConfig) -> Result<(), StartupError> {
+         .map_err(|e| StartupError::IoError("".to_owned(), e))
+ }
+ 
++/// The URL `--open` passes to the browser: a loopback one when the server
++/// listens there, since a local browser always reaches it, else the first.
++fn browser_url(urls: &[String]) -> Option<&str> {
++    urls.iter()
++        .find(|url| url.contains("//127.0.0.1:") || url.contains("//[::1]:"))
++        .or_else(|| urls.first())
++        .map(String::as_str)
++}
++
++#[cfg(target_os = "macos")]
++const BROWSER_OPENER: &str = "open";
++#[cfg(not(target_os = "macos"))]
++const BROWSER_OPENER: &str = "xdg-open";
++
++/// Start the platform's URL opener without waiting for the browser. A failure
++/// is logged and the server keeps running.
++fn open_browser(url: &str) {
++    let spawned = Command::new(BROWSER_OPENER)
++        .arg(url)
++        .stdin(Stdio::null())
++        .stdout(Stdio::null())
++        .spawn();
++    match spawned {
++        Ok(mut child) => {
++            // Reap the opener so it does not linger as a zombie.
++            thread::spawn(move || child.wait());
++        }
++        Err(e) => error!("Failed to run {BROWSER_OPENER} to open {url}: {e}"),
++    }
++}
++
+ /// Allows us to set low-level socket options
+ ///
+ /// This mainly used to set `set_only_v6` socket option
+@@ -543,3 +584,27 @@ async fn css(stylesheet: web::Data<String>) -> impl Responder {
+         .insert_header(ContentType(mime::TEXT_CSS))
+         .body(stylesheet.to_string())
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::browser_url;
++
++    fn urls(list: &[&str]) -> Vec<String> {
++        list.iter().map(|url| url.to_string()).collect()
++    }
++
++    #[test]
++    fn browser_url_prefers_loopback() {
++        let v4 = urls(&["http://10.0.0.2:8080/", "http://127.0.0.1:8080/"]);
++        assert_eq!(browser_url(&v4), Some("http://127.0.0.1:8080/"));
++        let v6 = urls(&["https://[fd00::2]:8080/x", "https://[::1]:8080/x"]);
++        assert_eq!(browser_url(&v6), Some("https://[::1]:8080/x"));
++    }
++
++    #[test]
++    fn browser_url_falls_back_to_first() {
++        let list = urls(&["http://10.0.0.2:8080/", "http://192.168.1.5:8080/"]);
++        assert_eq!(browser_url(&list), Some("http://10.0.0.2:8080/"));
++        assert_eq!(browser_url(&[]), None);
++    }
++}
+diff --git a/tests/open.rs b/tests/open.rs
+new file mode 100644
+index 0000000..eaed3de
+--- /dev/null
++++ b/tests/open.rs
+@@ -0,0 +1,65 @@
++// The fake opener is a shell script named after the Linux opener.
++#![cfg(all(unix, not(target_os = "macos")))]
++
++use std::fs;
++use std::os::unix::fs::PermissionsExt;
++use std::process::{Command, Stdio};
++use std::thread::sleep;
++use std::time::{Duration, Instant};
++
++use assert_cmd::cargo;
++use assert_fs::TempDir;
++use rstest::rstest;
++
++mod fixtures;
++
++use crate::fixtures::{Error, port, tmpdir};
++
++/// Run miniserve with a fake `xdg-open` first on PATH and return the
++/// arguments it received, or None if it never ran.
++fn opened_url(tmpdir: &TempDir, port: u16, extra: &[&str]) -> Result<Option<String>, Error> {
++    let bin = TempDir::new()?;
++    let record = bin.path().join("opened");
++    let opener = bin.path().join("xdg-open");
++    fs::write(
++        &opener,
++        format!(
++            "#!/bin/sh\necho \"$@\" > {}.tmp && mv {0}.tmp {0}\n",
++            record.display()
++        ),
++    )?;
++    fs::set_permissions(&opener, fs::Permissions::from_mode(0o755))?;
++    let path = format!("{}:{}", bin.path().display(), std::env::var("PATH")?);
++
++    let mut child = Command::new(cargo::cargo_bin!("miniserve"))
++        .env("PATH", path)
++        .args(["-p", &port.to_string(), "-i", "127.0.0.1"])
++        .args(extra)
++        .arg(tmpdir.path())
++        .stdout(Stdio::null())
++        .stderr(Stdio::null())
++        .spawn()?;
++
++    let deadline = Instant::now() + Duration::from_secs(5);
++    while !record.exists() && Instant::now() < deadline {
++        sleep(Duration::from_millis(50));
++    }
++    child.kill()?;
++    child.wait()?;
++    Ok(fs::read_to_string(&record).ok())
++}
++
++#[rstest]
++fn open_runs_opener_with_served_url(tmpdir: TempDir, port: u16) -> Result<(), Error> {
++    let opened = opened_url(&tmpdir, port, &["--open"])?;
++    assert_eq!(opened, Some(format!("http://127.0.0.1:{port}\n")));
++    Ok(())
++}
++
++#[rstest]
++fn no_opener_without_open(tmpdir: TempDir, port: u16) -> Result<(), Error> {
++    // Give a would-be opener time to run before checking it did not.
++    let opened = opened_url(&tmpdir, port, &[])?;
++    assert_eq!(opened, None);
++    Ok(())
++}

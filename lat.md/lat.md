@@ -9,6 +9,10 @@ lat:
       repo: https://github.com/kunobi-ninja/kache.git
       commit: 6a5ad16e52e0738cb991c03fc2865ca3493bada5
       strategy: fetch
+    miniserve:
+      repo: https://github.com/svenstaro/miniserve.git
+      commit: 2cd9c495ef25f2fcef505615f603e9de8f981915
+      strategy: fetch
 ---
 This directory documents the Gentoo overlay and its local package customizations.
 
