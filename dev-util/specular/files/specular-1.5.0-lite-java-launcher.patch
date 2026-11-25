@@ -1,0 +1,97 @@
+From e6ace957d70c29c47d7eae01fe8988d741ab71c7 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Wed, 25 Nov 2026 14:49:53 -0800
+Subject: [PATCH] Keep the Java launcher name specular-lite finds
+
+ensure_java resolved the Java it found through every symlink. On
+Gentoo, /usr/bin/java links to run-java-tool, which picks the tool by
+the name it was invoked under and refuses to run as itself, so TLC
+failed unless SPECULAR_LITE_JAVA named the JDK binary directly. Keep
+the path absolute without resolving its links.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ skills/specular-lite/scripts/prepare.py | 11 ++++++++--
+ tests/unit/test_lite_skill.py           | 27 ++++++++++++++++++++++++-
+ 2 files changed, 35 insertions(+), 3 deletions(-)
+
+diff --git a/skills/specular-lite/scripts/prepare.py b/skills/specular-lite/scripts/prepare.py
+index 04537e1c..4a668bf2 100644
+--- a/skills/specular-lite/scripts/prepare.py
++++ b/skills/specular-lite/scripts/prepare.py
+@@ -191,12 +191,19 @@ def java_works(executable: str) -> bool:
+     return result.returncode == 0 and version is not None and int(version.group(1)) >= 21
+ 
+ 
++def launcher_path(executable: str) -> str:
++    """An absolute path to executable that keeps its symlinks: launcher
++    wrappers such as Gentoo's run-java-tool pick the tool by the name they
++    were invoked under and refuse to run as themselves."""
++    return os.path.abspath(executable)
++
++
+ def ensure_java() -> str:
+     override = os.environ.get("SPECULAR_LITE_JAVA")
+     if override:
+         resolved = shutil.which(override)
+         if resolved is not None:
+-            resolved = str(Path(resolved).resolve())
++            resolved = launcher_path(resolved)
+         if resolved is None or not java_works(resolved):
+             raise RuntimeError(f"SPECULAR_LITE_JAVA is not a working Java 21+: {override}")
+         return resolved
+@@ -209,7 +216,7 @@ def ensure_java() -> str:
+         candidates.append(system_java)
+     for candidate in candidates:
+         if java_works(candidate):
+-            return str(Path(candidate).resolve())
++            return launcher_path(candidate)
+     system = {"Linux": "linux", "Darwin": "mac", "Windows": "windows"}.get(platform.system())
+     machine = platform.machine().lower()
+     architecture = {"x86_64": "x64", "amd64": "x64", "aarch64": "aarch64", "arm64": "aarch64"}.get(machine)
+diff --git a/tests/unit/test_lite_skill.py b/tests/unit/test_lite_skill.py
+index 42139fb7..004027bb 100644
+--- a/tests/unit/test_lite_skill.py
++++ b/tests/unit/test_lite_skill.py
+@@ -166,12 +166,37 @@ class LiteSkillTests(unittest.TestCase):
+                 mock.patch.object(self.prepare, "java_works", wraps=self.prepare.java_works) as probe,
+             ):
+                 resolved = self.prepare.ensure_java()
+-                self.assertEqual(resolved, str(java.resolve()))
++                self.assertEqual(resolved, str(java.absolute()))
+                 probe.assert_called_once_with(resolved)
+                 result = subprocess.run([resolved, "-version"], cwd=execution_dir, capture_output=True, text=True)
+                 self.assertEqual(result.returncode, 0, result.stderr)
+                 self.assertIn('version "21.', result.stderr)
+ 
++    @unittest.skipUnless(os.name == "posix", "fixture uses a POSIX executable")
++    def test_java_keeps_the_name_a_launcher_wrapper_dispatches_on(self) -> None:
++        # Gentoo links /usr/bin/java to run-java-tool, which runs the tool
++        # named by how it was invoked and refuses to run as itself.
++        wrapper = self.root / "run-java-tool"
++        wrapper.write_text(
++            "#!/bin/sh\n"
++            'test "${0##*/}" = java || { echo "refusing to run as ${0##*/}" >&2; exit 1; }\n'
++            "echo 'openjdk version \"25.0.5\"' >&2\n"
++        )
++        wrapper.chmod(0o755)
++        bin_dir = self.root / "bin"
++        bin_dir.mkdir()
++        (bin_dir / "java").symlink_to(wrapper)
++        for environment in ({"SPECULAR_LITE_JAVA": "java"}, {}):
++            with (
++                self.subTest(environment=environment),
++                mock.patch.dict(os.environ, {"PATH": str(bin_dir), **environment}),
++            ):
++                os.environ.pop("JAVA_HOME", None)
++                java = self.prepare.ensure_java()
++                self.assertEqual(java, str(bin_dir / "java"))
++                result = subprocess.run([java, "-version"], capture_output=True, text=True)
++                self.assertEqual(result.returncode, 0, result.stderr)
++
+     @unittest.skipUnless(os.name == "posix", "fixture uses a POSIX executable")
+     def test_invalid_java_override_does_not_fall_back_to_a_download(self) -> None:
+         java = self.root / "old-java"
+-- 
+2.56.1
+

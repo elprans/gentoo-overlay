@@ -1,0 +1,232 @@
+From 514d83807dcb5852714e5f82b412c3bfddaf774c Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Wed, 25 Nov 2026 13:33:23 -0800
+Subject: [PATCH 2/2] Let specular setup configure a packaged installation
+
+A distribution package installs Specular into a read-only tree that
+already provides the TLA+ jars, each MCP tool's Python and the CFA
+jar, and includes only the harnesses it was built with. setup.sh
+could not run there: it created virtual environments, ran Maven and
+pip, offered checkout-local skill scopes and wrote the Codex plugin
+into the tree.
+
+When the tree has a .specular-packaged marker, setup now uses the
+provided Python environments and CFA jar, skips tools and harnesses
+the package omits, installs skills globally, registers only the
+installed MCP servers, and builds the Codex plugin under
+$XDG_DATA_HOME/specular. A checkout behaves as before.
+---
+ scripts/infra/setup.sh            | 76 ++++++++++++++++++++++++++-----
+ tests/unit/test_setup_security.py | 38 ++++++++++++++++
+ 2 files changed, 102 insertions(+), 12 deletions(-)
+
+diff --git a/scripts/infra/setup.sh b/scripts/infra/setup.sh
+index eea2c533..f25e8be0 100755
+--- a/scripts/infra/setup.sh
++++ b/scripts/infra/setup.sh
+@@ -79,6 +79,11 @@ ask_yn() {
+ ask_scope() {
+   local agent_name="$1"
+   local answer
++  if [[ "$PACKAGED" == true ]]; then
++    print_status "Installing ${agent_name} skills globally: this Specular installation is shared." >&2
++    echo "global"
++    return 0
++  fi
+   while true; do
+     read -rp "$(echo -e "${BLUE}[?]${NC} Install ${agent_name} skills globally (all projects) or locally (this Specular checkout only)? (global/local): ")" answer
+     case "$answer" in
+@@ -199,6 +204,15 @@ setup_python_tool_env() {
+   local python_path="$4"
+   local requirements_file="${5:-}"
+ 
++  if [[ "$PACKAGED" == true ]]; then
++    if [[ -x "$python_path" ]]; then
++      print_success "$tool_name uses the system Python environment"
++    else
++      print_status "$tool_name is not installed; skipping."
++    fi
++    return 0
++  fi
++
+   if [[ ! -d "$tool_dir" ]]; then
+     print_error "$tool_name directory not found: $tool_dir"
+     exit 1
+@@ -221,6 +235,15 @@ build_cfa_jar() {
+   local project_root="$1"
+   local cfa_dir="$2"
+ 
++  if [[ "$PACKAGED" == true ]]; then
++    if compgen -G "$cfa_dir/target/*.jar" >/dev/null; then
++      print_success "CFA jar provided by the installation"
++    else
++      print_status "spec_analyzer is not installed; skipping the CFA jar."
++    fi
++    return 0
++  fi
++
+   if [[ ! -d "$cfa_dir" ]]; then
+     print_error "CFA tool directory not found: $cfa_dir"
+     exit 1
+@@ -261,6 +284,18 @@ INV_CHECKING_TOOL_PYTHON="$INV_CHECKING_TOOL_VENV/bin/python"
+ INV_CHECKING_TOOL_SERVER="$INV_CHECKING_TOOL_DIR/mcp_server.py"
+ SKILLS_SOURCE="$PROJECT_ROOT/skills"
+ CODEX_PLUGIN_ROOT="$PROJECT_ROOT/.specular-codex"
++# A distribution package marks its read-only tree. It provides the TLA+ jars,
++# each tool's Python, the CFA jar and only the harnesses it was built with.
++PACKAGED=false
++if [[ -f "$PROJECT_ROOT/.specular-packaged" ]]; then
++  PACKAGED=true
++  CODEX_PLUGIN_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/specular/codex-plugin"
++fi
++# A package includes only the harnesses it was built with: their launch
++# adapters. A checkout supports every harness.
++harness_installed() {
++  [[ "$PACKAGED" != true || -f "$PROJECT_ROOT/scripts/launch/adapters/$1.sh" ]]
++}
+ # Match the launcher's --claude-alias contract exactly: NAME uses ~/.NAME.
+ CLAUDE_USER_CONFIG_DIR="$HOME/.${CLAUDE_ALIAS:-claude}"
+ COPILOT_USER_CONFIG_DIR="${COPILOT_HOME:-$HOME/.copilot}"
+@@ -281,11 +316,14 @@ if ! command_exists java; then
+ fi
+ print_success "Java found: $(java -version 2>&1 | head -n1)"
+ 
+-if ! command_exists pip3; then
++if [[ "$PACKAGED" == true ]]; then
++  :
++elif ! command_exists pip3; then
+   print_error "pip3 is required but not found"
+   exit 1
++else
++  print_success "pip3 found"
+ fi
+-print_success "pip3 found"
+ 
+ # ─── TLA+ JARs ──────────────────────────────────────────────────────────────
+ 
+@@ -386,15 +424,22 @@ print_status "Agent configuration"
+ echo ""
+ 
+ # MCP server list (name, python path, server path)
+-MCP_SERVERS=(
+-  "tracedebugger|$TRACE_DEBUGGER_PYTHON|$TRACE_DEBUGGER_SERVER"
+-  "spec_analyzer|$SPEC_ANALYZER_PYTHON|$SPEC_ANALYZER_SERVER"
+-  "inv_checking_tool|$INV_CHECKING_TOOL_PYTHON|$INV_CHECKING_TOOL_SERVER"
+-)
++MCP_SERVERS=()
++for entry in \
++  "tracedebugger|$TRACE_DEBUGGER_PYTHON|$TRACE_DEBUGGER_SERVER" \
++  "spec_analyzer|$SPEC_ANALYZER_PYTHON|$SPEC_ANALYZER_SERVER" \
++  "inv_checking_tool|$INV_CHECKING_TOOL_PYTHON|$INV_CHECKING_TOOL_SERVER"; do
++  IFS='|' read -r _name _python _server <<< "$entry"
++  if [[ "$PACKAGED" != true || ( -x "$_python" && -f "$_server" ) ]]; then
++    MCP_SERVERS+=("$entry")
++  fi
++done
+ 
+ # --- Claude Code ---
+ echo -e "${BLUE}[1/3] Claude Code${NC}"
+-if ! command_exists claude; then
++if ! harness_installed claude-code; then
++  print_status "Claude Code support is not installed; skipping."
++elif ! command_exists claude; then
+   print_status "Claude Code CLI not found on PATH; skipping."
+ elif ask_yn "Install Specular for Claude Code?"; then
+   scope="$(ask_scope "Claude Code")"
+@@ -422,7 +467,9 @@ echo ""
+ 
+ # --- Codex ---
+ echo -e "${BLUE}[2/3] Codex${NC}"
+-if command_exists codex; then
++if ! harness_installed codex; then
++  codex_install="uninstalled"
++elif command_exists codex; then
+   codex_install="$(ask_codex_install)"
+ else
+   codex_install="missing"
+@@ -456,12 +503,17 @@ case "$codex_install" in
+   missing)
+     print_status "Codex CLI not found on PATH; skipping."
+     ;;
++  uninstalled)
++    print_status "Codex support is not installed; skipping."
++    ;;
+ esac
+ echo ""
+ 
+ # --- Copilot CLI ---
+ echo -e "${BLUE}[3/3] GitHub Copilot CLI${NC}"
+-if ! command_exists copilot; then
++if ! harness_installed copilot-cli; then
++  print_status "GitHub Copilot CLI support is not installed; skipping."
++elif ! command_exists copilot; then
+   print_status "GitHub Copilot CLI not found on PATH; skipping."
+ elif ask_yn "Install Specular for GitHub Copilot CLI?"; then
+   scope="$(ask_scope "Copilot CLI")"
+@@ -487,7 +539,7 @@ echo ""
+ # ─── Done ────────────────────────────────────────────────────────────────────
+ 
+ for agent in opencode pi; do
+-  if command_exists "$agent" && ask_yn "Install Specular skills for $agent?"; then
++  if harness_installed "$agent" && command_exists "$agent" && ask_yn "Install Specular skills for $agent?"; then
+     case "$agent" in
+       opencode) setup_skills "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills" "$SKILLS_SOURCE" ;;
+       pi) setup_skills "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/skills" "$SKILLS_SOURCE" ;;
+@@ -496,7 +548,7 @@ for agent in opencode pi; do
+ done
+ print_status "CI context tools are registered automatically for incremental runs."
+ print_status "TLC task tools are registered automatically for Specular runs."
+-if command_exists copilot && ! "$PROJECT_ROOT/tools/context_control/.venv/bin/python" -c 'import copilot' >/dev/null 2>&1; then
++if harness_installed copilot-cli && command_exists copilot && ! "$PROJECT_ROOT/tools/context_control/.venv/bin/python" -c 'import copilot' >/dev/null 2>&1; then
+   print_warning "Copilot context compaction needs Python 3.11+; other CI functionality remains available."
+ fi
+ 
+diff --git a/tests/unit/test_setup_security.py b/tests/unit/test_setup_security.py
+index 2c020ef7..18806c5a 100644
+--- a/tests/unit/test_setup_security.py
++++ b/tests/unit/test_setup_security.py
+@@ -264,6 +264,44 @@ printf '\\n' >> "$FAKE_COMMAND_LOG"
+         commands = command_log.read_text() if command_log.exists() else ""
+         return result, commands
+ 
++    def test_packaged_install_uses_its_tools_and_harnesses(self) -> None:
++        """A distribution package provides the tool Pythons, jars and only some harnesses."""
++        with tempfile.TemporaryDirectory() as tmp:
++            root = Path(tmp)
++            setup, env, command_log = self.make_checkout(root, {"claude", "codex"})
++            (root / ".specular-packaged").touch()
++            adapters = root / "scripts/launch/adapters"
++            adapters.mkdir(parents=True)
++            (adapters / "claude-code.sh").touch()
++            system_python = root / "bin/python3"
++            for tool in ("trace_debugger", "inv_checking_tool", "context_control", "tlc_tools"):
++                (root / "tools" / tool / ".venv/bin").mkdir(parents=True)
++                (root / "tools" / tool / ".venv/bin/python").symlink_to(system_python)
++                (root / "tools" / tool / "mcp_server.py").touch()
++            result = subprocess.run(
++                ["/bin/bash", str(setup)],
++                cwd=root,
++                env=env,
++                input="y\n",
++                capture_output=True,
++                text=True,
++                timeout=10,
++                check=False,
++            )
++            commands = command_log.read_text() if command_log.exists() else ""
++
++        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
++        for build in ("\tvenv\t", "\tpip\t", "mvn\t"):
++            self.assertNotIn(build, commands)
++        self.assertNotIn("globally (all projects) or locally", result.stdout + result.stderr)
++        self.assertIn(f"--target\t{root / 'home/.claude/skills'}", commands)
++        self.assertIn("tracedebugger", commands)
++        self.assertIn("inv_checking_tool", commands)
++        self.assertNotIn("spec_analyzer", commands)
++        self.assertIn("Codex support is not installed; skipping.", result.stdout)
++        self.assertNotIn("codex\tmcp", commands)
++        self.assertIn("GitHub Copilot CLI support is not installed; skipping.", result.stdout)
++
+     def test_missing_agents_are_reported_without_prompting(self) -> None:
+         with tempfile.TemporaryDirectory() as tmp:
+             result, commands = self.run_setup(Path(tmp), set(), "")

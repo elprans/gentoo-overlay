@@ -13,6 +13,10 @@ lat:
       repo: https://github.com/svenstaro/miniserve.git
       commit: 2cd9c495ef25f2fcef505615f603e9de8f981915
       strategy: fetch
+    specular:
+      repo: https://github.com/specular-org/Specular.git
+      commit: 6079cd135122cd0d9d86b3fca5aa4002ae435844
+      strategy: fetch
 ---
 This directory documents the Gentoo overlay and its local package customizations.
 

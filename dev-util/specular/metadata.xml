@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE pkgmetadata SYSTEM "https://www.gentoo.org/dtd/metadata.dtd">
+<pkgmetadata>
+	<maintainer type="person">
+		<email>el@prans.net</email>
+		<name>Elvis Pranskevichus</name>
+	</maintainer>
+	<use>
+		<flag name="claude-code">Install the Claude Code harness adapter and <pkg>dev-util/claude-code</pkg></flag>
+		<flag name="codex">Install the Codex harness adapter and <pkg>dev-util/codex</pkg></flag>
+		<flag name="mcp">Install the MCP servers for TLC, trace debugging, invariant checking and context control</flag>
+		<flag name="opencode">Install the OpenCode harness adapter and <pkg>dev-util/opencode-bin</pkg></flag>
+		<flag name="pi">Install the pi harness adapter; the pi agent itself is not packaged</flag>
+		<flag name="spec-analyzer">Build the control-flow analyzer and install the spec analyzer MCP server</flag>
+	</use>
+	<upstream>
+		<remote-id type="github">specular-org/Specular</remote-id>
+		<bugs-to>https://github.com/specular-org/Specular/issues</bugs-to>
+	</upstream>
+</pkgmetadata>

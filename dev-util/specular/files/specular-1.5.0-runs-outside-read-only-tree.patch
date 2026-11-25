@@ -1,0 +1,176 @@
+From ff4c7ed8a17d07ee27d95f6201596e52715f1e58 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Wed, 25 Nov 2026 13:31:21 -0800
+Subject: [PATCH 1/2] Store runs outside a read-only installation
+
+Runs were always created under SPECULAR_ROOT/runs, which fails when
+Specular is installed into a read-only tree such as a distribution
+package. A new specular.storage.runs_root keeps runs in a writable
+checkout as before, uses $XDG_STATE_HOME/specular/runs (default
+~/.local/state/specular/runs) otherwise, and honors SPECULAR_RUNS as
+an override. The pipeline, the batch scheduler and the stuck-loop
+watchdog all use it.
+---
+ scripts/infra/watchdog_stuck_loops.sh |  3 +-
+ src/specular/pipelinelib.py           |  3 +-
+ src/specular/schedulerlib.py          |  6 +++-
+ src/specular/storage.py               | 30 +++++++++++++++++
+ tests/unit/test_storage.py            | 46 +++++++++++++++++++++++++++
+ 5 files changed, 85 insertions(+), 3 deletions(-)
+ create mode 100644 src/specular/storage.py
+ create mode 100644 tests/unit/test_storage.py
+
+diff --git a/scripts/infra/watchdog_stuck_loops.sh b/scripts/infra/watchdog_stuck_loops.sh
+index f6d964f5..37c029c1 100755
+--- a/scripts/infra/watchdog_stuck_loops.sh
++++ b/scripts/infra/watchdog_stuck_loops.sh
+@@ -108,6 +108,7 @@ check_case() {
+     done
+ }
+ 
++RUNS_ROOT="$(python3 "$SPECULAR_ROOT/src/specular/storage.py")"
+ log "Watchdog started: threshold=${THRESHOLD_MIN}min, interval=${INTERVAL_SEC}s, pattern=*${CASE_PATTERN}"
+ 
+ while true; do
+@@ -117,7 +118,7 @@ while true; do
+         check_case "$case_dir"
+     done
+     # isolated layout (now the default): runs/<run-id>/<name>/.specular-output
+-    for case_dir in "$SPECULAR_ROOT"/runs/*/*${CASE_PATTERN}/; do
++    for case_dir in "$RUNS_ROOT"/*/*${CASE_PATTERN}/; do
+         [[ -d "$case_dir" ]] || continue
+         [[ "$case_dir" == */runs/latest/* ]] && continue   # symlink to newest run — skip the duplicate
+         check_case "$case_dir"
+diff --git a/src/specular/pipelinelib.py b/src/specular/pipelinelib.py
+index 3a1d7219..e287a8c6 100644
+--- a/src/specular/pipelinelib.py
++++ b/src/specular/pipelinelib.py
+@@ -54,6 +54,7 @@ from specular import (
+     rules,
+ )
+ from specular import quota as _quota
++from specular.storage import runs_root
+ from specular.adapters.utils.run_lock import inherited_run_lock_fds
+ from specular.agent_config import (
+     AgentConfigError,
+@@ -1560,7 +1561,7 @@ class Pipeline:
+         self._run_lock_fd = None
+ 
+     def run_storage_root(self) -> Path:
+-        return SPECULAR_ROOT / "runs"
++        return runs_root(SPECULAR_ROOT)
+ 
+     def _ci_initialization_complete(self) -> bool:
+         """Standalone initialization finishes with a valid verdict for this run."""
+diff --git a/src/specular/schedulerlib.py b/src/specular/schedulerlib.py
+index 8a409b46..18b78f36 100644
+--- a/src/specular/schedulerlib.py
++++ b/src/specular/schedulerlib.py
+@@ -77,6 +77,10 @@ from pathlib import Path
+ 
+ SCRIPT_DIR = Path(__file__).resolve().parent  # src/specular
+ SPECULAR_ROOT = SCRIPT_DIR.parent.parent
++# Script invocation puts src/specular/ on sys.path but not src/.
++if str(SPECULAR_ROOT / "src") not in sys.path:
++    sys.path.insert(0, str(SPECULAR_ROOT / "src"))
++from specular.storage import runs_root  # noqa: E402
+ # usage.sh and the default tasks.queue stay under scripts/exp/
+ EXP_DIR = SPECULAR_ROOT / "scripts" / "exp"
+ 
+@@ -437,7 +441,7 @@ class Scheduler:
+             # truncates agent.log can read the previous attempt's API error and
+             # misclassify a real failure as transient — costs at most the
+             # remaining bounded backoffs.
+-            agent_log = f"{SPECULAR_ROOT}/runs/{task_run_id}/{name}/.specular-output/agent.log"
++            agent_log = f"{runs_root(SPECULAR_ROOT)}/{task_run_id}/{name}/.specular-output/agent.log"
+             if os.path.isfile(agent_log) and _grep(agent_log, "API Error:"):
+                 is_transient = True
+ 
+diff --git a/src/specular/storage.py b/src/specular/storage.py
+new file mode 100644
+index 00000000..aef8aad7
+--- /dev/null
++++ b/src/specular/storage.py
+@@ -0,0 +1,30 @@
++"""Where Specular stores runs.
++
++A checkout keeps them in its own runs/ directory. An installation whose tree
++is read-only, such as a distribution package, stores them in the user's state
++directory instead. SPECULAR_RUNS overrides both.
++"""
++
++from __future__ import annotations
++
++import os
++import sys
++from pathlib import Path
++
++
++def runs_root(specular_root: Path) -> Path:
++    """The directory that holds every run's isolated workspace."""
++    override = os.environ.get("SPECULAR_RUNS")
++    if override:
++        return Path(override).expanduser()
++    if os.access(specular_root, os.W_OK):
++        return specular_root / "runs"
++    state = os.environ.get("XDG_STATE_HOME", "")
++    base = Path(state) if os.path.isabs(state) else Path.home() / ".local" / "state"
++    return base / "specular" / "runs"
++
++
++if __name__ == "__main__":
++    # Shell scripts ask for the runs directory of this file's installation.
++    print(runs_root(Path(__file__).resolve().parents[2]))
++    sys.exit(0)
+diff --git a/tests/unit/test_storage.py b/tests/unit/test_storage.py
+new file mode 100644
+index 00000000..a056f95d
+--- /dev/null
++++ b/tests/unit/test_storage.py
+@@ -0,0 +1,46 @@
++"""Runs live in a writable checkout, else in the user's state directory."""
++
++from __future__ import annotations
++
++import os
++import stat
++import tempfile
++import unittest
++from pathlib import Path
++from unittest import mock
++
++from specular.storage import runs_root
++
++
++class RunsRootTest(unittest.TestCase):
++    def setUp(self) -> None:
++        self.tmp = Path(tempfile.mkdtemp())
++
++    def test_writable_checkout_keeps_runs_in_tree(self) -> None:
++        with mock.patch.dict(os.environ, {}, clear=False):
++            os.environ.pop("SPECULAR_RUNS", None)
++            self.assertEqual(runs_root(self.tmp), self.tmp / "runs")
++
++    def test_read_only_install_uses_state_directory(self) -> None:
++        root = self.tmp / "usr-share-specular"
++        root.mkdir()
++        root.chmod(stat.S_IRUSR | stat.S_IXUSR)
++        self.addCleanup(root.chmod, stat.S_IRWXU)
++        if os.access(root, os.W_OK):
++            self.skipTest("root ignores directory modes")
++        state = {"XDG_STATE_HOME": str(self.tmp / "state")}
++        with mock.patch.dict(os.environ, state):
++            os.environ.pop("SPECULAR_RUNS", None)
++            self.assertEqual(runs_root(root), self.tmp / "state" / "specular" / "runs")
++        home = {"XDG_STATE_HOME": "relative/ignored", "HOME": str(self.tmp / "home")}
++        with mock.patch.dict(os.environ, home):
++            os.environ.pop("SPECULAR_RUNS", None)
++            self.assertEqual(runs_root(root), self.tmp / "home" / ".local" / "state" / "specular" / "runs")
++
++    def test_override_wins(self) -> None:
++        with mock.patch.dict(os.environ, {"SPECULAR_RUNS": str(self.tmp / "elsewhere")}):
++            self.assertEqual(runs_root(self.tmp), self.tmp / "elsewhere")
++
++
++if __name__ == "__main__":
++    unittest.main()

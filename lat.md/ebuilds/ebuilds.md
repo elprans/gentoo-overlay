@@ -6,6 +6,7 @@ Local package customizations can use overlay ebuilds or Portage user patches app
 - [[kache]] — Compiler cache, store compression, and compiler shims
 - [[google-antigravity-cli]] — Antigravity CLI releases ahead of GURU
 - [[miniserve]] — Static file server with a local `--open` flag and a release crate bundle
+- [[specular]] — TLA+ agent framework, its TLA+ tool jars, and read-only-tree patches
 
 ## Patch maintenance
 
