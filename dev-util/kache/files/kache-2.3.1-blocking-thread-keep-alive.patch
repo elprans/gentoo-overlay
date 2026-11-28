@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Wed, 25 Nov 2026 23:40:50 -0800
+Subject: [PATCH] Keep idle daemon blocking threads for five minutes
+
+Requests arrive in bursts as Cargo schedules units, and each pipeline
+holds a blocking thread. Tokio retires a thread after 10 s idle, so the
+daemon started threads again for every burst: a parallel build of a
+64-commit stack spawned 35 a second, with 150 to 220 alive at a time.
+Each new thread starts with empty allocator caches, and under glibc's
+allocator it could take an arena of its own. An idle thread costs only
+its stack.
+---
+ src/daemon.rs | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/src/daemon.rs b/src/daemon.rs
+index 5e6d0128..a1535a21 100644
+--- a/src/daemon.rs
++++ b/src/daemon.rs
+@@ -62,6 +62,8 @@ const KEY_CACHE_AUTHORITATIVE_MULTIPLIER: u64 = 5;
+ // remote HEAD checks longer than the original 60s × 5 trust window.
+ const KEY_CACHE_AUTHORITATIVE_MAX_AGE: Duration = Duration::from_secs(300);
+ const REMOTE_CHECK_WARMING_GRACE: Duration = Duration::from_millis(750);
++/// How long an idle blocking thread waits for work before it exits.
++const BLOCKING_THREAD_KEEP_ALIVE: Duration = Duration::from_secs(300);
+ const REMOTE_CHECK_SINGLEFLIGHT_MAX_KEYS: usize = 4096;
+ // Legacy clients do not send a deadline; their historical wait stays bounded.
+ const REMOTE_CHECK_LEGACY_BUDGET_MS: u64 = 3_000;
+@@ -7105,6 +7107,11 @@ pub fn run_server(
+     );
+     let rt = tokio::runtime::Builder::new_multi_thread()
+         .max_blocking_threads(capacity.blocking_threads)
++        // Requests arrive in bursts as Cargo schedules units, and each holds
++        // a blocking thread. Tokio's default retires a thread after 10 s
++        // idle, so every burst started dozens of threads again: a parallel
++        // build spawned 35 a second. Idle threads cost only their stacks.
++        .thread_keep_alive(BLOCKING_THREAD_KEEP_ALIVE)
+         .enable_all()
+         .build()?;
+ 
+-- 
+2.56.1
+

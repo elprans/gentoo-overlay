@@ -3,8 +3,11 @@
 
 EAPI=8
 
-# Registry crates are bundled locally with pycargoebuild from Cargo.lock.
+# Registry crates are bundled locally with pycargoebuild from upstream's
+# patched Cargo.lock; CRATES lists those the local patches add since.
 CRATES="
+	libmimalloc-sys@0.1.49
+	mimalloc@0.1.52
 "
 
 RUST_MIN_VER="1.95.0"
@@ -19,12 +22,13 @@ HOMEPAGE="
 SRC_URI="
 	https://github.com/kunobi-ninja/kache/archive/refs/tags/v${PV}.tar.gz -> ${P}.tar.gz
 	https://github.com/elprans/gentoo-overlay/releases/download/${P}/${P}-deps.tar.xz
+	${CARGO_CRATE_URIS}
 "
 
 LICENSE="Apache-2.0"
 # Dependent crate licenses
 LICENSE+="
-	0BSD Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD CC0-1.0
+	0BSD Apache-2.0 Apache-2.0-with-LLVM-exceptions BSD-2 BSD CC0-1.0
 	CDLA-Permissive-2.0 ISC MIT MPL-2.0 Unicode-3.0 Unicode-DFS-2016
 	WTFPL-2 ZLIB
 "
@@ -41,9 +45,22 @@ PATCHES=(
 	# environment changes, so a parallel test can re-key its probe memo.
 	"${FILESDIR}"/${P}-rustdoc-probe-test-env-lock.patch
 	# Opt-in [cache] store_compression: compress each fresh output through
-	# Btrfs before the store reflinks it, so the build tree and the store
-	# share compressed extents instead of uncompressed ones.
+	# Btrfs, or APFS decmpfs on macOS, before the store clones it, so the
+	# build tree and the store share compressed data. The APFS path needs a
+	# decmpfs dependency only the MacPorts port adds.
 	"${FILESDIR}"/${P}-store-compression.patch
+	# Daemon throughput under parallel builds: mimalloc instead of glibc's
+	# per-thread arenas, blocking threads kept for five minutes between
+	# bursts, and small key inputs' hashes kept in memory.
+	"${FILESDIR}"/${P}-mimalloc.patch
+	"${FILESDIR}"/${P}-blocking-thread-keep-alive.patch
+	"${FILESDIR}"/${P}-key-input-hash-memo.patch
+	# Restore writable outputs by cloning beside the target, instead of
+	# through a private directory and a cross-directory rename.
+	"${FILESDIR}"/${P}-writable-restore-in-place.patch
+	# One prediction row per source tree, so checkouts at different commits
+	# stop replacing each other's rows.
+	"${FILESDIR}"/${P}-prediction-rows-by-tree.patch
 )
 
 # Names linked by upstream's canonical shim farm (kache_shims::farm::SHIM_NAMES).
@@ -83,17 +100,33 @@ src_install() {
 		dosym -r /usr/bin/kache "/usr/lib/kache/${name}"
 	done
 	: > "${ED}/usr/lib/kache/.kache-shims" || die
-	# env-update joins PATH entries in file-name order; sorting before
-	# 50baselayout places the shims ahead of /usr/bin for every login. ROOTPATH
-	# is left alone, so root shells bypass kache.
-	newenvd - 10kache <<< 'PATH="/usr/lib/kache"'
+	# Login shells of non-root users put the shims first in PATH. env.d would
+	# also reach /etc/profile.env, which Portage builds inherit, so it is not
+	# used. The fish file sorts after user conf.d files, keeping the shims
+	# ahead of the directories they prepend.
+	insinto /etc/profile.d
+	newins - kache.sh <<-'_EOF_'
+		if [ "$(id -u)" != 0 ]; then
+		  case ":${PATH}:" in
+		    *:/usr/lib/kache:*) ;;
+		    *) PATH="/usr/lib/kache:${PATH}"; export PATH ;;
+		  esac
+		fi
+	_EOF_
+	insinto /etc/fish/conf.d
+	newins - zz-kache.fish <<-'_EOF_'
+		if test (id -u) != 0
+		    fish_add_path --global --move --path /usr/lib/kache
+		end
+	_EOF_
 
 	einstalldocs
 }
 
 pkg_postinst() {
-	elog "/etc/env.d/10kache puts the shim directory ahead of the compilers in"
-	elog "every login PATH; run 'env-update' and log in again to apply it."
+	elog "/etc/profile.d/kache.sh and /etc/fish/conf.d/zz-kache.fish put the"
+	elog "shim directory ahead of the compilers in non-root login PATHs; log in"
+	elog "again to apply it. Portage builds and root shells bypass kache."
 	elog "Run 'kache init' as each user to configure Cargo's compiler wrapper"
 	elog "and the systemd user service; 'kache init --shims /usr/lib/kache'"
 	elog "reuses this package's shim directory, and"

@@ -1,0 +1,610 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Thu, 26 Nov 2026 11:41:32 -0800
+Subject: [PATCH] Key guarded prediction rows by their tree digest
+
+A prediction row was keyed by the unit's identity alone and held the one
+tree digest it was last recorded under. Commits that change only sources
+keep a unit's identity, so checkouts at different commits, or one
+checkout moving between them, kept replacing a single row with their own
+tree. Every other tree then found a row with the wrong digest
+(`TreeChanged`) and paid a walk, a dep-info pre-pass and a recheck,
+although its own closure had been recorded before.
+
+The tree guard is computed before the lookup, so key a guarded row by
+the identity and the digest together (`prediction_row_key`). Each tree
+keeps its own row, and a tree nothing was recorded under finds no row,
+which also lets the lookup fall through to the shared and portable rows.
+A row is still only used under the digest it carries, so nothing is
+accepted that a matching single row would not have been. Rows outside
+the guard and remote rows keep their keys; `last_used` pruning bounds
+the extra rows.
+
+Tests that expected `TreeChanged` after a change to the tree now expect
+`NoRecord`, and the round-trip tests check that one identity keeps a
+row per tree.
+---
+ src/cache_key.rs               | 69 +++++++++++++++++++-------
+ src/cache_key/tests.rs         | 88 +++++++++++++++++++++++-----------
+ src/wrapper/tests.rs           | 50 +++++++++++++------
+ src/wrapper/tests/rustc_hit.rs | 23 ++++++---
+ 4 files changed, 164 insertions(+), 66 deletions(-)
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index d3505f7b..fd6f1ea4 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -3087,8 +3087,8 @@ fn predicted_key_inputs(
+     // out is kept here and not asked for again.
+     let mut from_remote = None;
+     let Some(record) = file_hasher
+-        .input_prediction(&identity)
+-        .or_else(|| file_hasher.input_prediction(shared.as_deref()?))
++        .input_prediction(&identity, tree.as_deref())
++        .or_else(|| file_hasher.input_prediction(shared.as_deref()?, tree.as_deref()))
+         .or_else(|| {
+             let shared = shared.as_deref()?;
+             let record = remote_plain_row(shared, &registry_src_of(&vars)?)?;
+@@ -3137,6 +3137,27 @@ fn predicted_key_inputs(
+     validated
+ }
+ 
++/// The index key of the row recorded for `identity` under the guard `tree`.
++///
++/// A row is only ever used under the tree digest it carries, and the guard
++/// is computed before the lookup. Keying the row by both keeps one row per
++/// tree: checkouts at different commits, or one checkout moving between
++/// commits, each find the row for the tree they have instead of replacing a
++/// single row that holds the last tree written. A unit outside the guard
++/// keeps the plain identity.
++fn prediction_row_key<'a>(identity: &'a str, tree: Option<&str>) -> std::borrow::Cow<'a, str> {
++    match tree {
++        Some(tree) => {
++            std::borrow::Cow::Owned(format!("{identity}{PREDICTION_TREE_SEPARATOR}{tree}"))
++        }
++        None => std::borrow::Cow::Borrowed(identity),
++    }
++}
++
++/// Separates an identity from the tree digest in a row key. Identities are
++/// hex digests or prefixed ones and never contain it.
++const PREDICTION_TREE_SEPARATOR: &str = "@tree:";
++
+ /// Keep a registry unit's shared row that came from the remote and checked
+ /// out, so the next build finds it locally.
+ fn keep_remote_plain_row(
+@@ -3233,7 +3254,7 @@ fn portable_key_inputs(
+             |var| file_hasher.invocation_env.var_os(var),
+         )
+     };
+-    if let Some(record) = file_hasher.portable_prediction(identity) {
++    if let Some(record) = file_hasher.portable_prediction(identity, guard) {
+         return validate(&record);
+     }
+     let record = remote_portable_row(identity).ok_or(Rejection::NoRecord)?;
+@@ -9231,6 +9252,7 @@ impl<'db> FileHasher<'db> {
+         let Some(cache) = self.cache.as_ref() else {
+             return;
+         };
++        let key = prediction_row_key(identity, tree.as_deref());
+         let record = InputPrediction::from_dep_info(dep_info, tree);
+         let json = match serde_json::to_string(&record) {
+             Ok(json) => json,
+@@ -9239,21 +9261,26 @@ impl<'db> FileHasher<'db> {
+                 return;
+             }
+         };
+-        if let Err(error) = cache.put_input_prediction(identity, record.schema, crate_name, &json) {
++        if let Err(error) = cache.put_input_prediction(&key, record.schema, crate_name, &json) {
+             tracing::debug!("input prediction record failed: {error}");
+         }
+     }
+ 
+-    /// The closure recorded for `identity`, if this build can still read it.
++    /// The closure recorded for `identity` under `tree`, if this build can
++    /// still read it ([`prediction_row_key`]).
+     ///
+     /// The Rust prediction path validates this closure before deriving a key.
+     /// Missing rows, unknown schemas, and undecodable records return `None`,
+     /// so the caller runs the pre-pass.
+     ///
+-    pub(crate) fn input_prediction(&self, identity: &str) -> Option<InputPrediction> {
++    pub(crate) fn input_prediction(
++        &self,
++        identity: &str,
++        tree: Option<&str>,
++    ) -> Option<InputPrediction> {
+         let _trace = crate::phase_trace::phase("prediction_read");
+         let cache = self.cache.as_ref()?;
+-        let (schema, json) = match cache.get_input_prediction(identity) {
++        let (schema, json) = match cache.get_input_prediction(&prediction_row_key(identity, tree)) {
+             Ok(row) => row?,
+             Err(error) => {
+                 tracing::debug!("input prediction lookup failed: {error}");
+@@ -9291,23 +9318,29 @@ impl<'db> FileHasher<'db> {
+                 return;
+             }
+         };
+-        if let Err(error) = cache.put_input_prediction(identity, record.schema, crate_name, &json) {
++        let key = prediction_row_key(identity, Some(&record.tree));
++        if let Err(error) = cache.put_input_prediction(&key, record.schema, crate_name, &json) {
+             tracing::debug!("portable prediction record failed: {error}");
+         }
+     }
+ 
+-    /// The relocated closure recorded for `identity`, read under the same
+-    /// rules as [`FileHasher::input_prediction`].
+-    pub(crate) fn portable_prediction(&self, identity: &str) -> Option<PortablePrediction> {
++    /// The relocated closure recorded for `identity` under the guard `tree`,
++    /// read under the same rules as [`FileHasher::input_prediction`].
++    pub(crate) fn portable_prediction(
++        &self,
++        identity: &str,
++        tree: &str,
++    ) -> Option<PortablePrediction> {
+         let _trace = crate::phase_trace::phase("prediction_read");
+         let cache = self.cache.as_ref()?;
+-        let (schema, json) = match cache.get_input_prediction(identity) {
+-            Ok(row) => row?,
+-            Err(error) => {
+-                tracing::debug!("portable prediction lookup failed: {error}");
+-                return None;
+-            }
+-        };
++        let (schema, json) =
++            match cache.get_input_prediction(&prediction_row_key(identity, Some(tree))) {
++                Ok(row) => row?,
++                Err(error) => {
++                    tracing::debug!("portable prediction lookup failed: {error}");
++                    return None;
++                }
++            };
+         if schema != PORTABLE_PREDICTION_SCHEMA {
+             return None;
+         }
+diff --git a/src/cache_key/tests.rs b/src/cache_key/tests.rs
+index 1e388840..2048ad60 100644
+--- a/src/cache_key/tests.rs
++++ b/src/cache_key/tests.rs
+@@ -6851,7 +6851,7 @@ fn an_rlib_only_member_is_predicted_only_under_the_workspace_guard() {
+     local.record_input_prediction(&identity, Some("kt"), &inside, Some("other".into()));
+     assert_eq!(
+         predicted_key_inputs(&args, &local, &mut None),
+-        Err(Rejection::TreeChanged)
++        Err(Rejection::NoRecord)
+     );
+     local.record_input_prediction(&identity, Some("kt"), &inside, Some(guard.clone()));
+     assert_eq!(
+@@ -6861,7 +6861,7 @@ fn an_rlib_only_member_is_predicted_only_under_the_workspace_guard() {
+     write_file(&root.join("kt/assets/b.txt"), "b");
+     assert_eq!(
+         predicted_key_inputs(&args, &local, &mut None),
+-        Err(Rejection::TreeChanged),
++        Err(Rejection::NoRecord),
+         "a file joins the directory a macro lists"
+     );
+     std::fs::remove_file(root.join("kt/assets/b.txt")).unwrap();
+@@ -6955,7 +6955,7 @@ fn a_flight_waiter_digests_the_tree_again() {
+     });
+     assert_eq!(
+         predicted_key_inputs(&args, &hasher, &mut tree),
+-        Err(Rejection::TreeChanged),
++        Err(Rejection::NoRecord),
+         "the guard from before the wait is not used again"
+     );
+     let now = tree.expect("the guard is taken again").digest;
+@@ -7495,10 +7495,12 @@ fn a_remote_row_is_kept_only_once_it_checks_out() {
+         env_deps: vec![],
+     };
+     keep_remote_plain_row(&hasher, "refused", &args, &record, &Err(Rejection::Missing));
+-    assert_eq!(hasher.input_prediction("refused"), None);
++    assert_eq!(hasher.input_prediction("refused", None), None);
+     keep_remote_plain_row(&hasher, "kept", &args, &record, &Ok(dep_info));
+     assert_eq!(
+-        hasher.input_prediction("kept").map(|kept| kept.sources),
++        hasher
++            .input_prediction("kept", None)
++            .map(|kept| kept.sources),
+         Some(record.sources.clone())
+     );
+ }
+@@ -8769,13 +8771,15 @@ fn a_portable_prediction_round_trips_and_no_other_decoder_reads_it() {
+     let db = dir.path().join("index.db");
+     let hasher = FileHasher::persistent(&db);
+     let record = portable_test_record();
+-    assert_eq!(hasher.portable_prediction("unit"), None);
++    let tree = record.tree.clone();
++    assert_eq!(hasher.portable_prediction("unit", &tree), None);
+     hasher.record_portable_prediction("unit", Some("kt"), &record);
+     assert_eq!(
+-        FileHasher::persistent(&db).portable_prediction("unit"),
++        FileHasher::persistent(&db).portable_prediction("unit", &tree),
+         Some(record)
+     );
+-    assert_eq!(hasher.input_prediction("unit"), None);
++    assert_eq!(hasher.portable_prediction("unit", "another-tree"), None);
++    assert_eq!(hasher.input_prediction("unit", Some(&tree)), None);
+     hasher.record_input_prediction(
+         "plain",
+         Some("kt"),
+@@ -8785,25 +8789,35 @@ fn a_portable_prediction_round_trips_and_no_other_decoder_reads_it() {
+         },
+         Some("tree".to_string()),
+     );
+-    assert_eq!(hasher.portable_prediction("plain"), None);
++    assert_eq!(hasher.portable_prediction("plain", "tree"), None);
+     let cache = hasher.cache.as_ref().unwrap();
+     cache
+-        .put_input_prediction("corrupt", PORTABLE_PREDICTION_SCHEMA, None, "not json")
++        .put_input_prediction(
++            &prediction_row_key("corrupt", Some(&tree)),
++            PORTABLE_PREDICTION_SCHEMA,
++            None,
++            "not json",
++        )
+         .unwrap();
+-    assert_eq!(hasher.portable_prediction("corrupt"), None);
++    assert_eq!(hasher.portable_prediction("corrupt", &tree), None);
+     let stale = serde_json::to_string(&PortablePrediction {
+         schema: PREDICTION_SCHEMA,
+         ..portable_test_record()
+     })
+     .unwrap();
+     cache
+-        .put_input_prediction("mismatched", PORTABLE_PREDICTION_SCHEMA, None, &stale)
++        .put_input_prediction(
++            &prediction_row_key("mismatched", Some(&tree)),
++            PORTABLE_PREDICTION_SCHEMA,
++            None,
++            &stale,
++        )
+         .unwrap();
+-    assert_eq!(hasher.portable_prediction("mismatched"), None);
++    assert_eq!(hasher.portable_prediction("mismatched", &tree), None);
+ 
+     let no_db = FileHasher::new();
+     no_db.record_portable_prediction("unit", None, &portable_test_record());
+-    assert_eq!(no_db.portable_prediction("unit"), None);
++    assert_eq!(no_db.portable_prediction("unit", &tree), None);
+ }
+ 
+ /// A tree the recorder wrote the relocated row from, in a temporary
+@@ -9030,7 +9044,7 @@ fn a_registry_unit_reads_a_relocated_record_under_its_out_dir_guard() {
+     std::fs::write(out.join("extra.rs"), "").unwrap();
+     assert_eq!(
+         predicted_key_inputs(&args, &hasher, &mut None),
+-        Err(Rejection::TreeChanged),
++        Err(Rejection::NoRecord),
+         "a file added under OUT_DIR changes the guard"
+     );
+ }
+@@ -9130,7 +9144,7 @@ fn an_aliased_out_dir_takes_the_shared_row(macro_dep: bool) {
+         std::fs::write(alias.join("stray.rs"), "").unwrap();
+         assert_eq!(
+             predicted_key_inputs(&args_b, &hasher, &mut None),
+-            Err(Rejection::TreeChanged),
++            Err(Rejection::NoRecord),
+             "the tree guard reads the alias as OUT_DIR"
+         );
+         std::fs::remove_file(alias.join("stray.rs")).unwrap();
+@@ -9182,20 +9196,21 @@ fn input_prediction_round_trips_through_the_database() {
+     let hasher = FileHasher::persistent(&db);
+     assert!(hasher.supports_input_predictions());
+     assert_eq!(
+-        hasher.input_prediction("unit"),
++        hasher.input_prediction("unit", None),
+         None,
+         "an identity never recorded has no prediction"
+     );
+     hasher.record_input_prediction("unit", Some("demo"), &dep_info, None);
+ 
+     let record = FileHasher::persistent(&db)
+-        .input_prediction("unit")
++        .input_prediction("unit", None)
+         .expect("the recorded closure must survive a new process");
+     assert_eq!(record.schema, PREDICTION_SCHEMA);
+     assert_eq!(record.sources, dep_info.source_files);
+     assert_eq!(record.env_deps, dep_info.env_deps);
+ 
+-    // Re-recording replaces rather than accumulates.
++    // A row recorded under a tree is a row of its own: the row without
++    // one stays as it was.
+     let narrower = DepInfo {
+         source_files: vec![PathBuf::from("/w/src/lib.rs")],
+         env_deps: Vec::new(),
+@@ -9207,11 +9222,30 @@ fn input_prediction_round_trips_through_the_database() {
+         Some("tree-digest".to_string()),
+     );
+     let record = FileHasher::persistent(&db)
+-        .input_prediction("unit")
++        .input_prediction("unit", Some("tree-digest"))
+         .unwrap();
+     assert_eq!(record.sources, narrower.source_files);
+     assert!(record.env_deps.is_empty());
+     assert_eq!(record.tree.as_deref(), Some("tree-digest"));
++    assert_eq!(
++        FileHasher::persistent(&db)
++            .input_prediction("unit", None)
++            .unwrap()
++            .sources,
++        dep_info.source_files
++    );
++    assert_eq!(
++        FileHasher::persistent(&db).input_prediction("unit", Some("other-tree")),
++        None,
++        "a tree nothing was recorded under has no prediction"
++    );
++
++    // Re-recording under the same tree replaces rather than accumulates.
++    FileHasher::persistent(&db).record_input_prediction("unit", Some("demo"), &narrower, None);
++    let record = FileHasher::persistent(&db)
++        .input_prediction("unit", None)
++        .unwrap();
++    assert_eq!(record.sources, narrower.source_files);
+ }
+ 
+ /// The tree guard: a record for a proc-macro-dependent unit is only usable
+@@ -9373,7 +9407,7 @@ fn emitted_closure_keeps_the_precompile_tree_guard() {
+     hasher.record_input_prediction(&identity, Some("guarded"), &closure, tree);
+     assert_eq!(
+         predicted_key_inputs(&args, &hasher, &mut None),
+-        Err(Rejection::TreeChanged)
++        Err(Rejection::NoRecord)
+     );
+     std::fs::remove_file(package.join("macro-input.txt")).unwrap();
+     assert_eq!(
+@@ -9406,14 +9440,14 @@ fn a_prediction_from_another_schema_is_not_read() {
+     cache
+         .put_input_prediction("future", PREDICTION_SCHEMA + 1, None, "{\"anything\":1}")
+         .unwrap();
+-    assert_eq!(hasher.input_prediction("future"), None);
++    assert_eq!(hasher.input_prediction("future", None), None);
+ 
+     // A row whose column says the right schema but whose bytes do not
+     // decode is the same answer.
+     cache
+         .put_input_prediction("corrupt", PREDICTION_SCHEMA, None, "not json")
+         .unwrap();
+-    assert_eq!(hasher.input_prediction("corrupt"), None);
++    assert_eq!(hasher.input_prediction("corrupt", None), None);
+ 
+     // And a row whose stored schema disagrees with its own payload.
+     let stale = format!(
+@@ -9423,7 +9457,7 @@ fn a_prediction_from_another_schema_is_not_read() {
+     cache
+         .put_input_prediction("mismatched", PREDICTION_SCHEMA, None, &stale)
+         .unwrap();
+-    assert_eq!(hasher.input_prediction("mismatched"), None);
++    assert_eq!(hasher.input_prediction("mismatched", None), None);
+ }
+ 
+ /// A hasher with no database has nowhere to keep a record. The daemon's
+@@ -9442,7 +9476,7 @@ fn recording_without_a_database_is_a_no_op() {
+         },
+         None,
+     );
+-    assert_eq!(hasher.input_prediction("unit"), None);
++    assert_eq!(hasher.input_prediction("unit", None), None);
+ }
+ 
+ #[test]
+@@ -21535,7 +21569,7 @@ fn a_guarded_record_is_refused_when_the_tree_changed() {
+     on.record_input_prediction(&identity, Some("kt"), &closure, Some("stale".to_string()));
+     assert_eq!(
+         predicted_key_inputs(&with_macro, &on, &mut None),
+-        Err(Rejection::TreeChanged)
++        Err(Rejection::NoRecord)
+     );
+ 
+     on.record_input_prediction(&identity, Some("kt"), &closure, Some(tree.clone()));
+@@ -21548,7 +21582,7 @@ fn a_guarded_record_is_refused_when_the_tree_changed() {
+     std::fs::write(package.join("extra.txt"), "read by the macro").unwrap();
+     assert_eq!(
+         predicted_key_inputs(&with_macro, &on, &mut None),
+-        Err(Rejection::TreeChanged),
++        Err(Rejection::NoRecord),
+         "a file added under the package changes the tree"
+     );
+     unsafe {
+diff --git a/src/wrapper/tests.rs b/src/wrapper/tests.rs
+index eaf93256..b155d5f0 100644
+--- a/src/wrapper/tests.rs
++++ b/src/wrapper/tests.rs
+@@ -179,7 +179,12 @@ fn input_predictions_record_only_when_enabled_and_backed_by_a_store() {
+     };
+     let identity = crate::cache_key::rustc_prediction_identity(&args)
+         .expect("an invocation with a crate root has an identity");
+-    let recorded = |store: &Store| store.file_hasher().input_prediction(&identity).is_some();
++    let recorded = |store: &Store| {
++        store
++            .file_hasher()
++            .input_prediction(&identity, None)
++            .is_some()
++    };
+ 
+     // Off by default, which is the state every user is in today.
+     assert!(!config.input_predictions);
+@@ -200,7 +205,10 @@ fn input_predictions_record_only_when_enabled_and_backed_by_a_store() {
+         recorded(&store),
+         "an enabled build with a store must remember what it discovered"
+     );
+-    let record = store.file_hasher().input_prediction(&identity).unwrap();
++    let record = store
++        .file_hasher()
++        .input_prediction(&identity, None)
++        .unwrap();
+     assert_eq!(record.sources, closure.source_files);
+ 
+     // And with no closure there is nothing to record: an invocation that
+@@ -215,7 +223,7 @@ fn input_predictions_record_only_when_enabled_and_backed_by_a_store() {
+     assert_eq!(
+         store
+             .file_hasher()
+-            .input_prediction(&identity)
++            .input_prediction(&identity, None)
+             .unwrap()
+             .sources,
+         closure.source_files,
+@@ -281,8 +289,8 @@ fn a_registry_unit_reading_its_out_dir_records_a_relocated_row() {
+         &key(reads_out_dir, "tree"),
+     );
+     let hasher = store.file_hasher();
+-    assert!(hasher.input_prediction(&shared).is_none());
+-    let record = hasher.portable_prediction(&relocatable).unwrap();
++    assert!(hasher.input_prediction(&shared, Some("tree")).is_none());
++    let record = hasher.portable_prediction(&relocatable, "tree").unwrap();
+     assert_eq!(record.tree, "tree");
+ 
+     let package_only = crate::cache_key::DepInfo {
+@@ -297,7 +305,10 @@ fn a_registry_unit_reading_its_out_dir_records_a_relocated_row() {
+         &key(package_only.clone(), "tree-2"),
+     );
+     assert_eq!(
+-        hasher.input_prediction(&shared).unwrap().sources,
++        hasher
++            .input_prediction(&shared, Some("tree-2"))
++            .unwrap()
++            .sources,
+         package_only.source_files
+     );
+ }
+@@ -352,15 +363,15 @@ fn a_workspace_units_rows_carry_the_guard_only_while_it_covers_the_closure() {
+         tree_guard: Some(crate::cache_key::TreeGuard::stamping("tree", &root)),
+         ..Default::default()
+     };
+-    let trees = || {
++    let trees = |guard: Option<&str>| {
+         let hasher = store.file_hasher();
+-        let tree = |identity: &str| hasher.input_prediction(identity).unwrap().tree;
++        let tree = |identity: &str| hasher.input_prediction(identity, guard).unwrap().tree;
+         (tree(&local), tree(&shared))
+     };
+     let lib = PathBuf::from("kt/src/lib.rs");
+     record_input_prediction(&config, Some(&store), &args, true, &key(vec![lib.clone()]));
+     let guarded = Some("tree".to_string());
+-    assert_eq!(trees(), (guarded.clone(), guarded));
++    assert_eq!(trees(Some("tree")), (guarded.clone(), guarded));
+     record_input_prediction(
+         &config,
+         Some(&store),
+@@ -368,7 +379,7 @@ fn a_workspace_units_rows_carry_the_guard_only_while_it_covers_the_closure() {
+         true,
+         &key(vec![lib, base.join("outside.txt")]),
+     );
+-    assert_eq!(trees(), (None, None), "a file outside the workspace");
++    assert_eq!(trees(None), (None, None), "a file outside the workspace");
+ }
+ 
+ /// A guard is recorded only while the trees it read have not moved since it
+@@ -419,7 +430,7 @@ fn a_record_keeps_no_guard_once_its_tree_moved() {
+     let local = crate::cache_key::rustc_prediction_identity(&args).unwrap();
+     let shared = crate::cache_key::rustc_shared_prediction_identity(&args).unwrap();
+     let (portable, _) = crate::cache_key::workspace_record(&args, &dep_info, Some("tree")).unwrap();
+-    let record = |guard: crate::cache_key::TreeGuard| {
++    let record = |guard: crate::cache_key::TreeGuard, under: Option<&str>| {
+         let key = crate::cache_key::KeyOutputs {
+             dep_info: Some(dep_info.clone()),
+             tree_guard: Some(guard),
+@@ -427,20 +438,29 @@ fn a_record_keeps_no_guard_once_its_tree_moved() {
+         };
+         record_input_prediction(&config, Some(&store), &args, true, &key);
+         let hasher = store.file_hasher();
+-        let tree = |identity: &str| hasher.input_prediction(identity).unwrap().tree;
++        let tree = |identity: &str| hasher.input_prediction(identity, under).unwrap().tree;
+         (
+             tree(&local),
+             tree(&shared),
+-            hasher.portable_prediction(&portable).map(|row| row.tree),
++            hasher
++                .portable_prediction(&portable, under.unwrap_or("before"))
++                .map(|row| row.tree),
+         )
+     };
+ 
+     let taken = crate::cache_key::TreeGuard::stamping("before", &root);
+     std::fs::remove_file(root.join("kt/a.txt")).unwrap();
+-    assert_eq!(record(taken), (None, None, None), "a file removed since");
++    assert_eq!(
++        record(taken, None),
++        (None, None, None),
++        "a file removed since"
++    );
+     let taken = crate::cache_key::TreeGuard::stamping("after", &root);
+     let after = Some("after".to_string());
+-    assert_eq!(record(taken), (after.clone(), after.clone(), after));
++    assert_eq!(
++        record(taken, Some("after")),
++        (after.clone(), after.clone(), after)
++    );
+ }
+ 
+ fn eligible_incremental_args(temp: &tempfile::TempDir, crate_name: &str) -> RustcArgs {
+diff --git a/src/wrapper/tests/rustc_hit.rs b/src/wrapper/tests/rustc_hit.rs
+index 7d9390d5..48ab2eef 100644
+--- a/src/wrapper/tests/rustc_hit.rs
++++ b/src/wrapper/tests/rustc_hit.rs
+@@ -300,7 +300,7 @@ fn shared_width_hits_reject_legacy_diagnostics_before_restoring_any_output() {
+                 fixture
+                     .store
+                     .file_hasher()
+-                    .input_prediction(&identity)
++                    .input_prediction(&identity, None)
+                     .is_none()
+             );
+         }
+@@ -556,7 +556,10 @@ fn completion_child() {
+         &key_record(),
+     );
+     let identity = crate::cache_key::rustc_prediction_identity(&fixture.args).unwrap();
+-    let prediction = fixture.store.file_hasher().input_prediction(&identity);
++    let prediction = fixture
++        .store
++        .file_hasher()
++        .input_prediction(&identity, None);
+     if fails {
+         assert!(restored.is_err());
+         assert!(
+@@ -683,12 +686,17 @@ fn predictions_belong_to_the_key_store_and_are_not_rewritten_when_declined() {
+         fixture
+             .store
+             .file_hasher()
+-            .input_prediction(&identity)
++            .input_prediction(&identity, None)
+             .unwrap()
+             .sources,
+         closure.source_files
+     );
+-    assert!(fallback.file_hasher().input_prediction(&identity).is_none());
++    assert!(
++        fallback
++            .file_hasher()
++            .input_prediction(&identity, None)
++            .is_none()
++    );
+ 
+     fixture
+         .context()
+@@ -712,7 +720,7 @@ fn predictions_belong_to_the_key_store_and_are_not_rewritten_when_declined() {
+         fixture
+             .store
+             .file_hasher()
+-            .input_prediction(&identity)
++            .input_prediction(&identity, None)
+             .unwrap()
+             .sources,
+         closure.source_files
+@@ -768,7 +776,10 @@ fn remote_hits_report_provenance_and_record_fresh_predictions() {
+             }
+         );
+         let identity = crate::cache_key::rustc_prediction_identity(&fixture.args).unwrap();
+-        let prediction = fixture.store.file_hasher().input_prediction(&identity);
++        let prediction = fixture
++            .store
++            .file_hasher()
++            .input_prediction(&identity, None);
+         assert_eq!(prediction.is_some(), record_closure);
+         if let Some(prediction) = prediction {
+             assert_eq!(prediction.sources, fixture.closure().source_files);
+-- 
+2.56.1
+

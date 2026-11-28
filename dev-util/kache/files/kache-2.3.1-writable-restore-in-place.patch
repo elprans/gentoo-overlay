@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Thu, 26 Nov 2026 10:01:48 -0800
+Subject: [PATCH] Clone writable restores in place before using a private
+ directory
+
+`link_to_target` restored `WritableCopy` outputs, such as `.rmeta` and
+`.rlib` files, with the in-place clone hard-wired to fail. Each restore
+therefore made a private directory beside the target, cloned the blob
+into it, renamed the clone into the target's directory and removed the
+directory again. A rename between directories takes the filesystem's
+rename lock, so concurrent builds queued on one lock for every hit.
+
+Clone into the stage beside the target first, as
+`prepare_writable_target_from_file` and the client workspace path
+already do. The stage's creation mode still decides the permissions, and
+the private directory remains the fallback when the in-place clone
+fails. The test entry point keeps refusing the in-place clone so the
+fallback tests still reach the paths they exercise.
+---
+ crates/kache-store/src/link.rs | 69 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 65 insertions(+), 4 deletions(-)
+
+diff --git a/crates/kache-store/src/link.rs b/crates/kache-store/src/link.rs
+index 72439d1e..61b2948e 100644
+--- a/crates/kache-store/src/link.rs
++++ b/crates/kache-store/src/link.rs
+@@ -458,16 +458,45 @@ fn create_restore_directories(path: &Path) -> std::io::Result<()> {
+ ///
+ /// Every strategy tries reflink first, then uses its own fallback.
+ pub fn link_to_target(store_path: &Path, target_path: &Path, strategy: LinkStrategy) -> Result<()> {
+-    link_to_target_via(store_path, target_path, strategy, try_reflink)
++    link_to_target_with(
++        store_path,
++        target_path,
++        strategy,
++        kache_fs::try_clone_extents_into,
++        try_reflink,
++    )
+ }
+ 
+-/// [`link_to_target`] with the reflink attempt passed in, so tests can run the
+-/// no-CoW fallbacks on a filesystem that clones.
++/// [`link_to_target`] with the reflink attempt passed in and no in-place
++/// clone, so tests can run the no-CoW fallbacks on a filesystem that clones.
++#[cfg(test)]
+ fn link_to_target_via(
+     store_path: &Path,
+     target_path: &Path,
+     strategy: LinkStrategy,
+     reflink: fn(&Path, &Path) -> Result<()>,
++) -> Result<()> {
++    link_to_target_with(
++        store_path,
++        target_path,
++        strategy,
++        |_, _| Err(std::io::ErrorKind::Unsupported.into()),
++        reflink,
++    )
++}
++
++/// Link with both clone attempts passed in.
++///
++/// A writable restore clones into its stage beside the target first. Only
++/// when that fails does it clone inside a private sibling directory, whose
++/// publication renames across directories and so takes the filesystem's
++/// rename lock on every restore.
++fn link_to_target_with(
++    store_path: &Path,
++    target_path: &Path,
++    strategy: LinkStrategy,
++    clone_into: fn(&Path, &fs::File) -> std::io::Result<()>,
++    reflink: fn(&Path, &Path) -> Result<()>,
+ ) -> Result<()> {
+     let do_link = || -> Result<()> {
+         if strategy == LinkStrategy::WritableCopy {
+@@ -479,7 +508,7 @@ fn link_to_target_via(
+                 prepare_writable_target_from_file_via(
+                     store_path,
+                     target_path,
+-                    |_, _| Err(std::io::ErrorKind::Unsupported.into()),
++                    clone_into,
+                     |source, target| reflink(source, target).map_err(std::io::Error::other),
+                 )?
+             };
+@@ -5854,6 +5883,38 @@ Unified_mm_ettings-WrongChannel0.o: Unified_mm_ettings-WrongChannel0.mm \\
+         );
+     }
+ 
++    #[test]
++    fn writable_restores_clone_into_their_stage_before_a_private_directory() {
++        fn clone_by_writing(source: &Path, stage: &fs::File) -> std::io::Result<()> {
++            std::io::copy(&mut fs::File::open(source)?, &mut &*stage).map(|_| ())
++        }
++        fn private_reflink(_: &Path, _: &Path) -> Result<()> {
++            panic!("an in-place clone must not fall back to a private directory")
++        }
++        let dir = tempfile::tempdir().unwrap();
++        let blob = dir.path().join("blob");
++        let target = dir.path().join("libfoo.rmeta");
++        fs::write(&blob, b"metadata").unwrap();
++        link_to_target_with(
++            &blob,
++            &target,
++            LinkStrategy::WritableCopy,
++            clone_by_writing,
++            private_reflink,
++        )
++        .unwrap();
++        assert_eq!(fs::read(&target).unwrap(), b"metadata");
++        let names: Vec<_> = fs::read_dir(dir.path())
++            .unwrap()
++            .map(|entry| entry.unwrap().file_name())
++            .collect();
++        assert_eq!(
++            names.len(),
++            2,
++            "no stage or clone directory is left: {names:?}"
++        );
++    }
++
+     #[cfg(unix)]
+     #[test]
+     fn writable_copy_restore_isolates_metadata_even_over_a_readonly_hardlink() {
+-- 
+2.56.1
+

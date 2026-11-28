@@ -7,7 +7,7 @@ lat:
       strategy: fetch
     kache:
       repo: https://github.com/kunobi-ninja/kache.git
-      commit: 7fe0b281f939ce0b7a99734f22437e0aad69468d
+      commit: 6a5ad16e52e0738cb991c03fc2865ca3493bada5
       strategy: fetch
 ---
 This directory documents the Gentoo overlay and its local package customizations.

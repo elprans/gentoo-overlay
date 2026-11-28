@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Elvis Pranskevichus <el@prans.net>
+Date: Thu, 26 Nov 2026 00:35:04 -0800
+Subject: [PATCH] Keep small key inputs' hashes in memory for the process's
+ life
+
+The index memoises a key input's hash only from 64 KiB up, as reading a
+smaller file costs about what looking its row up does. A daemon serving
+every build on the machine reads the same small sources and headers
+again for each unit that names them, though: a build script compiling
+PostgreSQL's C sources reads hundreds of headers per file, and a
+parallel build of a 64-commit stack spent a twelfth of the daemon's CPU
+hashing them.
+
+The process now keeps every hash it reads, at any size, in a sharded
+in-memory map, under the rule an index row is written under: the stats
+around the read agreed, and the stamp was settled when observed. A key
+looks a stamp up there before the index or the file, and gets a hash
+only for the same path, size, times and inode. Each of 16 shards starts
+over after 16 Ki stamps, so the map stays within a few tens of
+megabytes.
+---
+ src/cache_key.rs |  14 ++++--
+ src/hash_memo.rs | 119 +++++++++++++++++++++++++++++++++++++++++++++++
+ src/main.rs      |   1 +
+ 3 files changed, 131 insertions(+), 3 deletions(-)
+ create mode 100644 src/hash_memo.rs
+
+diff --git a/src/cache_key.rs b/src/cache_key.rs
+index 9f79c18e..d3505f7b 100644
+--- a/src/cache_key.rs
++++ b/src/cache_key.rs
+@@ -10437,17 +10437,24 @@ impl<'db> FileHasher<'db> {
+             self.note_too_new(fingerprint);
+         }
+ 
++        let eligible = file_hash_memo_eligible(fingerprint.inode, cfg!(windows));
++        if eligible && let Some(hash) = crate::hash_memo::get(fingerprint) {
++            self.record_hit();
++            return Ok((hash, Some(observed), true));
++        }
++
+         let memo_floor = if keyed {
+             SOURCE_MEMO_MIN_BYTES
+         } else {
+             MIN_PERSISTED_HASH_BYTES
+         };
+-        if fingerprint.size < memo_floor
+-            || !file_hash_memo_eligible(fingerprint.inode, cfg!(windows))
+-        {
++        if fingerprint.size < memo_floor || !eligible {
+             let hash = read_file_hash(path)?;
+             self.record_miss(fingerprint.size);
+             let (observed, unchanged) = self.restat_after_read(path, observed, keyed);
++            if eligible {
++                crate::hash_memo::record(&observed, unchanged, &hash);
++            }
+             return Ok((hash, Some(observed), unchanged));
+         }
+ 
+@@ -10477,6 +10484,7 @@ impl<'db> FileHasher<'db> {
+         let hash = read_file_hash(path)?;
+         self.record_miss(fingerprint.size);
+         let (observed, unchanged) = self.restat_after_read(path, observed, keyed);
++        crate::hash_memo::record(&observed, unchanged, &hash);
+         if unchanged {
+             self.pending_memo
+                 .borrow_mut()
+diff --git a/src/hash_memo.rs b/src/hash_memo.rs
+new file mode 100644
+index 00000000..006850a1
+--- /dev/null
++++ b/src/hash_memo.rs
+@@ -0,0 +1,119 @@
++//! The hashes of key inputs this process has read, by exact stamp.
++//!
++//! The index memoises a key input's hash only from 64 KiB up, as reading a
++//! smaller file costs about what looking its row up does. In a daemon that
++//! serves every build on the machine, though, the same small sources and
++//! headers are read again for each unit that names them: a build script
++//! compiling PostgreSQL's C sources reads hundreds of headers per file, and
++//! a parallel build of a 64-commit stack spent a twelfth of the daemon's CPU
++//! hashing them. Looking a stamp up in memory costs far less than either.
++//!
++//! A hash enters only under the rule an index row is written under: two
++//! stats around the read agreed, and the stamp was settled when observed
++//! ([`ObservedFingerprint::settled`]). It is served back only for the same
++//! stamp, path, size, times and inode.
++
++use kache_store::file_hash::{FileFingerprint, ObservedFingerprint};
++use std::collections::HashMap;
++use std::hash::BuildHasher;
++use std::sync::{LazyLock, Mutex};
++
++/// Shards, so that the daemon's threads seldom wait on one lock.
++const SHARDS: usize = 16;
++
++/// Stamps each shard holds before it starts over: 256 Ki stamps in all, a
++/// few tens of megabytes.
++const STAMPS_PER_SHARD: usize = 16 * 1024;
++
++type Shard = Mutex<HashMap<FileFingerprint, String>>;
++
++static MEMO: LazyLock<[Shard; SHARDS]> =
++    LazyLock::new(|| std::array::from_fn(|_| Mutex::new(HashMap::new())));
++
++fn shard(fingerprint: &FileFingerprint) -> &'static Shard {
++    let hash = foldhash::fast::FixedState::default().hash_one(fingerprint);
++    &MEMO[(hash as usize) % SHARDS]
++}
++
++/// The hash read for exactly this stamp, if this process holds one.
++pub(crate) fn get(fingerprint: &FileFingerprint) -> Option<String> {
++    shard(fingerprint).lock().ok()?.get(fingerprint).cloned()
++}
++
++/// Keep `hash` for `observed`'s stamp, if the rule above allows.
++pub(crate) fn record(observed: &ObservedFingerprint, unchanged: bool, hash: &str) {
++    if !unchanged || !observed.settled() {
++        return;
++    }
++    let fingerprint = &observed.fingerprint;
++    if let Ok(mut stamps) = shard(fingerprint).lock() {
++        insert_bounded(&mut stamps, fingerprint, hash);
++    }
++}
++
++/// Insert into a shard, which starts over once full rather than grow.
++fn insert_bounded(
++    stamps: &mut HashMap<FileFingerprint, String>,
++    fingerprint: &FileFingerprint,
++    hash: &str,
++) {
++    if stamps.len() >= STAMPS_PER_SHARD {
++        stamps.clear();
++    }
++    stamps.insert(fingerprint.clone(), hash.to_owned());
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use kache_store::file_hash::HASH_SETTLE_NS;
++
++    fn observed(path: &str, changed_ns: i64, observed_ns: i64) -> ObservedFingerprint {
++        ObservedFingerprint {
++            fingerprint: FileFingerprint {
++                path: path.to_owned(),
++                size: 10,
++                mtime_ns: changed_ns,
++                ctime_ns: changed_ns,
++                inode: 7,
++            },
++            observed_ns,
++        }
++    }
++
++    #[test]
++    fn a_settled_unchanged_read_is_served_for_exactly_its_stamp() {
++        let read = observed("/hash-memo/settled", 1_000, 1_000 + HASH_SETTLE_NS);
++        record(&read, true, "aa");
++        assert_eq!(get(&read.fingerprint).as_deref(), Some("aa"));
++
++        let mut moved = read.fingerprint.clone();
++        moved.ctime_ns += 1;
++        assert_eq!(get(&moved), None);
++        let mut swapped = read.fingerprint.clone();
++        swapped.inode += 1;
++        assert_eq!(get(&swapped), None);
++    }
++
++    #[test]
++    fn a_read_that_saw_a_change_or_an_unsettled_stamp_is_not_kept() {
++        let changed = observed("/hash-memo/changed", 1_000, 1_000 + HASH_SETTLE_NS);
++        record(&changed, false, "bb");
++        assert_eq!(get(&changed.fingerprint), None);
++
++        // A second write in the same timestamp tick would keep this stamp.
++        let fresh = observed("/hash-memo/fresh", 1_000, 1_000 + HASH_SETTLE_NS - 1);
++        record(&fresh, true, "cc");
++        assert_eq!(get(&fresh.fingerprint), None);
++    }
++
++    #[test]
++    fn a_full_shard_starts_over_rather_than_growing() {
++        let mut stamps = HashMap::new();
++        for n in 0..=STAMPS_PER_SHARD {
++            let read = observed(&format!("/hash-memo/many/{n}"), 0, HASH_SETTLE_NS);
++            insert_bounded(&mut stamps, &read.fingerprint, "dd");
++        }
++        assert_eq!(stamps.len(), 1);
++    }
++}
+diff --git a/src/main.rs b/src/main.rs
+index f94cb3e5..2c32c37c 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -43,6 +43,7 @@ mod key_inputs;
+ use kache_store::link;
+ mod cache_remote;
+ mod embedded_checkout;
++mod hash_memo;
+ mod link_probe;
+ mod machine;
+ mod maintenance;
+-- 
+2.56.1
+
