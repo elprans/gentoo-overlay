@@ -22,3 +22,4 @@ This directory documents the Gentoo overlay and its local package customizations
 
 - [[ebuilds]] — Package customization and patch maintenance
 - [[commits]] — Commit tooling and message format
+- [[style]] — How comments, Lat sections and commit messages are written
